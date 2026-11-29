@@ -186,7 +186,8 @@ impl Mpv {
                 ),
                 ("keep-open", "yes"),
                 ("volume", "75"),
-                // egui 按 sRGB 合成；SDR 源的 gamma 由 Player::match_system_gamma 调整。
+                // egui 的视频纹理与界面均约定为 sRGB；保持源元数据由 mpv 解释。
+                ("target-prim", "bt.709"),
                 ("target-trc", "srgb"),
             ] {
                 check(option(
@@ -342,6 +343,7 @@ impl Mpv {
     pub fn render_opengl(
         &self,
         fbo: u32,
+        internal_format: u32,
         width: usize,
         height: usize,
         force: bool,
@@ -357,7 +359,7 @@ impl Mpv {
                 fbo: fbo as c_int,
                 width: width as c_int,
                 height: height as c_int,
-                internal_format: 0,
+                internal_format: internal_format as c_int,
             };
             let mut flip: c_int = 0;
             let mut block: c_int = 0;

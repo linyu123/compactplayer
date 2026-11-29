@@ -711,6 +711,7 @@ dependencies = [
  "image",
  "libloading",
  "objc2 0.5.3",
+ "raw-window-handle",
  "rfd",
  "serde_json",
 ]

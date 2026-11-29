@@ -46,6 +46,14 @@ impl GlVideo {
         self.fbo.0.get()
     }
 
+    pub fn internal_format(&self) -> u32 {
+        if self.srgb {
+            glow::SRGB8_ALPHA8
+        } else {
+            glow::RGBA8
+        }
+    }
+
     /// 调整纹理尺寸，返回是否发生变化。
     pub fn resize(&mut self, size: [usize; 2]) -> Result<bool, String> {
         if self.size == size || size[0] == 0 || size[1] == 0 {
@@ -65,11 +73,7 @@ impl GlVideo {
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                if self.srgb {
-                    glow::SRGB8_ALPHA8
-                } else {
-                    glow::RGBA8
-                } as i32,
+                self.internal_format() as i32,
                 size[0] as i32,
                 size[1] as i32,
                 0,

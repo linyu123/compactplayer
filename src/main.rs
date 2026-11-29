@@ -1,5 +1,7 @@
 mod capture;
+mod color_shader;
 mod decoder;
+mod display_color;
 mod gl_video;
 mod interaction;
 mod macos_open;
@@ -50,6 +52,7 @@ struct Player {
     eof_armed: bool,
     capture: capture::Capture,
     decoder: decoder::Decoder,
+    display_color: String,
 }
 
 impl Player {
@@ -116,6 +119,7 @@ impl Player {
             eof_armed: false,
             capture: capture::Capture::default(),
             decoder: decoder::Decoder::default(),
+            display_color: "尚未设置窗口颜色空间".into(),
         }
     }
 
@@ -147,7 +151,7 @@ impl Player {
         self.gl = gl;
         self.backend = Some(result?);
         self.waker_installed = false;
-        self.decoder.gamma_adjusted = false;
+        self.reset_color_backend();
         self.runtime = path;
         Ok(())
     }
@@ -184,7 +188,8 @@ impl Player {
         let Some(path) = self.playlist.get(index).cloned() else {
             return;
         };
-        // 滤镜会改写新文件的 gamma 标签，换文件前移除，加载后按实际源重新判断。
+        self.clear_hdtv_shader();
+        // 切换文件前移除可选 gamma 对照滤镜，避免影响下一项。
         if self.decoder.gamma_adjusted {
             self.command(&["vf", "remove", "@system-gamma"]);
             self.decoder.gamma_adjusted = false;
@@ -504,6 +509,7 @@ impl eframe::App for Player {
                         let result = video.resize(size).and_then(|resized| {
                             backend.render_opengl(
                                 video.fbo(),
+                                video.internal_format(),
                                 size[0],
                                 size[1],
                                 resized || !self.gl_ready,
@@ -813,6 +819,11 @@ fn main() -> eframe::Result {
                 .clone()
                 .filter(|_| std::env::var("COMPACT_PLAYER_RENDER").as_deref() != Ok("software"));
             let mut player = Player::create(gl);
+            player.display_color = match display_color::configure(creation) {
+                Ok(description) => description,
+                Err(error) => format!("sRGB 设置失败：{error}"),
+            };
+            eprintln!("窗口颜色空间：{}", player.display_color);
             player.add(
                 std::env::args_os()
                     .skip(1)

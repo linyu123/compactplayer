@@ -8,7 +8,7 @@ case "$architecture" in
     *) echo "不支持的处理器：$architecture" >&2; exit 1 ;;
 esac
 MACOSX_DEPLOYMENT_TARGET="$minimum" cargo build --release --offline --target "$target" --bin compact-player
-bundle="dist/$architecture/轻巧播放器.app"
+bundle="dist/hdtv-test/$architecture/轻巧播放器.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Frameworks" "$bundle/Contents/Resources"
 cp "target/$target/release/compact-player" "$bundle/Contents/MacOS/compact-player"
 cp resources/Info.plist "$bundle/Contents/Info.plist"
@@ -24,4 +24,4 @@ staging=$(mktemp -d -t compact-player-dmg)
 trap 'rm -rf "$staging"' EXIT
 ditto "$bundle" "$staging/轻巧播放器.app"
 ln -s /Applications "$staging/Applications"
-hdiutil create -volname '轻巧播放器' -srcfolder "$staging" -ov -format UDZO "dist/CompactPlayer-0.1.6-${architecture}-hwdec-retina-test.dmg"
+hdiutil create -volname '轻巧播放器' -srcfolder "$staging" -ov -format UDZO "dist/CompactPlayer-0.1.6-${architecture}-hdtv-test.dmg"

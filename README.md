@@ -144,3 +144,16 @@ Intel 包适用于 macOS 12+，包含播放运行库和图标，使用本地临�
 - 后台导出显示进度、可取消，取消和失败清理任务临时文件；正常关闭应用会终止导出。
 
 验证导出：`COMPACT_TEST_VIDEO=/path/video.mp4 cargo test --offline --bin compact-player exports_and_cancels_without_overwriting -- --ignored`。
+
+### 色彩输出对照（独立测试分支）
+
+底部“解码”打开设置后，“色彩输出”提供：
+
+- 自动：使用 mpv 默认目标传递函数，不改写输入标签。
+- sRGB 输出：显式将输出目标设为 sRGB，便于检查输出转换影响。
+- 系统 HDTV 曲线（实验）：仅对 OpenGL 的 BT.709/BT.1886 SDR 使用系统参考曲线进行 GPU 转换，不改写源标签；其他输入自动回退。
+- SDR 提亮对照（实验）：sRGB 输出，同时把 BT.1886 输入按 gamma 2.0 解释；仅供同帧比较，不保证与 QuickTime 匹配。PQ/HLG 不应用此 gamma 覆盖。
+
+本测试包默认选择“系统 HDTV 曲线（实验）”，不满足条件的输入自动回退。模式仅本次运行有效，可在暂停时切换。当前 OpenGL 8 位纹理仍为 SDR 输出；HDR 由 mpv 色调映射，尚未实现原生 HDR 或显示器 ICC 集成。
+
+macOS OpenGL 实测脚本：`python3 scripts/check-color-gl.py /path/libmpv.dylib /path/video.mp4 /tmp/color-ab`。输出同一暂停帧的原始 FBO PPM 和诊断数据，不等同于经过系统合成的屏幕截图。
