@@ -1,5 +1,8 @@
 # Compact Player
 
+Intel 0.1.6 硬解测试分支：默认优先 VideoToolbox 硬解，底部“解码”入口可切换软件解码并查看实际状态。
+对照步骤与验证范围见 [Intel 硬解测试说明](docs/intel-hwdec-0.1.6.md)。
+
 面向 macOS 的 Rust 播放器原型，采用接近 PotPlayer 的紧凑深色布局。
 
 ## libmpv 集成进度
@@ -12,7 +15,8 @@
 
 检查命令：`cargo run --bin check_libmpv -- runtime/libmpv-libs_v0.7.3_macos-arm64-video-default/libmpv.dylib`。
 可追加媒体路径验证无画面、无音频输出的播放进度。
-GUI 已切换为进程内 libmpv，通过软件渲染 API 将 RGBA 帧上传到 egui 纹理，视频显示在主窗口。
+GUI 使用进程内 libmpv。默认通过 OpenGL 渲染 API 直接画到 egui 的原生纹理，配合 `hwdec=videotoolbox` 零拷贝硬解，画面不经过 CPU。
+OpenGL 内核创建失败时回退软件渲染（RGBA 缓冲区上传纹理 + `videotoolbox-copy`）；设置 `COMPACT_PLAYER_RENDER=software` 可强制使用软件渲染，便于对比。
 
 ## 运行
 
@@ -20,6 +24,28 @@ GUI 已切换为进程内 libmpv，通过软件渲染 API 将 RGBA 帧上传到 
 无需安装 mpv 命令行程序或 Homebrew。可用 `cargo run -- /absolute/path/video.mkv` 直接打开视频。
 macOS 桌面启动可用 `bash scripts/run-app.sh /absolute/path/video.mkv`，它生成开发用 app 外壳并启动。
 该外壳仍依赖当前项目的 runtime/ 路径，不是可分发安装包。
+
+执行 `bash scripts/package-app.sh` 构建自带运行库的 Release 应用与 DMG，输出在 dist/。
+默认按当前处理器打包：Apple Silicon 要求 macOS 14+，Intel 要求 macOS 12+；使用本地临时签名，未做 Apple 公证。
+打开 DMG 后将“轻巧播放器”拖入 Applications；应用优先加载包内 Frameworks/ 下的 libmpv。
+
+### Intel / macOS 12 适配
+
+分支 `codex/intel-macos12` 支持独立构建 Intel 包。
+
+```bash
+rustup target add x86_64-apple-darwin
+bash scripts/install-libmpv.sh x86_64
+bash scripts/package-app.sh x86_64
+```
+
+测试包输出为 `dist/CompactPlayer-0.1.6-x86_64-hwdec-retina-test.dmg`，应用位于 `dist/x86_64/轻巧播放器.app`。
+构建时设置 `MACOSX_DEPLOYMENT_TARGET=12.0`，应用声明最低 macOS 12.0。
+Intel 运行库使用同一发行的 amd64 构建，下载按固定 SHA-256 校验。
+在 Apple Silicon 上可交叉编译；运行 Intel 二进制需要 Rosetta。
+最低版本声明和本机测试不能替代 Monterey Intel 真机验证。
+已在 Apple Silicon 的 Rosetta 下通过包内 Intel libmpv 的彩色帧渲染、暂停、继续、跳转及停止检查，DMG 和应用签名校验通过。
+Apple Silicon 包使用 `bash scripts/package-app.sh arm64`，两种包和运行库分别存放。
 默认使用项目 runtime/ 中的运行库，也可通过 `COMPACT_PLAYER_LIBMPV` 环境变量指定完整动态库路径。
 顶部 Runtime 按钮可切换 libmpv.dylib；同目录需要包含配套依赖库，选择仅在本次运行有效。
 
@@ -32,8 +58,6 @@ macOS 桌面启动可用 `bash scripts/run-app.sh /absolute/path/video.mkv`，�
 - 空格暂停，左右方向键跳转五秒；快捷键在控制窗口有焦点时生效。
 - 关闭窗口时释放渲染上下文及 libmpv 实例。
 
-当前采用软件解码和软件渲染，渲染缓冲上限为 1920×1080，会有 CPU 拷贝开销。
-尚未实现 GPU 渲染、硬件解码、自动连播、断点续播或独立应用打包。
 渲染及控制检查：`cargo run --bin check_render -- /path/libmpv.dylib /path/test-video.mp4`。
 此检查需要含彩色画面且时长超过一秒的测试视频。
 
@@ -51,8 +75,8 @@ macOS 桌面启动可用 `bash scripts/run-app.sh /absolute/path/video.mkv`，�
 
 ## 应用打包
 
-独立应用打包：`bash scripts/package-app.sh`，输出 `dist/CompactPlayer-0.1.6-main-arm64.dmg`。
-此包适用于 Apple Silicon、macOS 14+，包含播放运行库和图标，使用本地临时签名，尚未公证。
+独立应用打包：`bash scripts/package-app.sh x86_64`，输出 `dist/CompactPlayer-0.1.6-x86_64-hwdec-retina-test.dmg`。
+Intel 包适用于 macOS 12+，包含播放运行库和图标，使用本地临时签名，尚未公证。
 
 ## 0.1.4 全屏与操作体验（开发分支）
 
@@ -120,3 +144,16 @@ macOS 桌面启动可用 `bash scripts/run-app.sh /absolute/path/video.mkv`，�
 - 后台导出显示进度、可取消，取消和失败清理任务临时文件；正常关闭应用会终止导出。
 
 验证导出：`COMPACT_TEST_VIDEO=/path/video.mp4 cargo test --offline --bin compact-player exports_and_cancels_without_overwriting -- --ignored`。
+
+### 色彩输出对照（独立测试分支）
+
+底部“解码”打开设置后，“色彩输出”提供：
+
+- 自动：使用 mpv 默认目标传递函数，不改写输入标签。
+- sRGB 输出：显式将输出目标设为 sRGB，便于检查输出转换影响。
+- 系统 HDTV 曲线（实验）：仅对 OpenGL 的 BT.709/BT.1886 SDR 使用系统参考曲线进行 GPU 转换，不改写源标签；其他输入自动回退。
+- SDR 提亮对照（实验）：sRGB 输出，同时把 BT.1886 输入按 gamma 2.0 解释；仅供同帧比较，不保证与 QuickTime 匹配。PQ/HLG 不应用此 gamma 覆盖。
+
+本测试包默认选择“系统 HDTV 曲线（实验）”，不满足条件的输入自动回退。模式仅本次运行有效，可在暂停时切换。当前 OpenGL 8 位纹理仍为 SDR 输出；HDR 由 mpv 色调映射，尚未实现原生 HDR 或显示器 ICC 集成。
+
+macOS OpenGL 实测脚本：`python3 scripts/check-color-gl.py /path/libmpv.dylib /path/video.mp4 /tmp/color-ab`。输出同一暂停帧的原始 FBO PPM 和诊断数据，不等同于经过系统合成的屏幕截图。

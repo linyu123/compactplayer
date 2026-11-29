@@ -1,10 +1,15 @@
 mod capture;
+mod color_shader;
+mod decoder;
+mod display_color;
+mod gl_video;
 mod interaction;
 mod macos_open;
 mod media;
 mod mpv;
 mod playback;
 mod ui;
+mod video_layout;
 
 use eframe::egui;
 use std::path::PathBuf;
@@ -21,6 +26,11 @@ struct Player {
     playlist: Vec<PathBuf>,
     selected: Option<usize>,
     texture: Option<egui::TextureHandle>,
+    /// 非空时使用 OpenGL 零拷贝渲染，否则回退软件 RGBA 路径。
+    gl: Option<std::sync::Arc<eframe::glow::Context>>,
+    gl_video: Option<gl_video::GlVideo>,
+    gl_ready: bool,
+    video_image: Option<std::sync::Arc<egui::ColorImage>>,
     brand: Option<egui::TextureHandle>,
     pixels: Vec<u8>,
     size: [usize; 2],
@@ -35,13 +45,23 @@ struct Player {
     rewinding: bool,
     last_rewind: std::time::Instant,
     interaction: interaction::Interaction,
+    cursor_visible: Option<bool>,
+    /// 当前内核是否已注册新帧回调。
+    waker_installed: bool,
     mode: playback::Mode,
     eof_armed: bool,
     capture: capture::Capture,
+    decoder: decoder::Decoder,
+    display_color: String,
 }
 
 impl Player {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::create(None)
+    }
+
+    fn create(gl: Option<std::sync::Arc<eframe::glow::Context>>) -> Self {
         let path = std::env::var_os("COMPACT_PLAYER_LIBMPV")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -55,10 +75,13 @@ impl Player {
                         }
                     }
                 }
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("runtime/libmpv-libs_v0.7.3_macos-arm64-video-default/libmpv.dylib")
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(if cfg!(target_arch = "x86_64") {
+                    "runtime/libmpv-libs_v0.7.3_macos-amd64-video-default/libmpv.dylib"
+                } else {
+                    "runtime/libmpv-libs_v0.7.3_macos-arm64-video-default/libmpv.dylib"
+                })
             });
-        let result = mpv::Mpv::new(&path);
+        let (result, gl) = Self::load_backend(&path, true, gl);
         let status = match &result {
             Ok(backend) => format!(
                 "准备就绪 / {}",
@@ -72,6 +95,10 @@ impl Player {
             playlist: Vec::new(),
             selected: None,
             texture: None,
+            gl,
+            gl_video: None,
+            gl_ready: false,
+            video_image: None,
             brand: None,
             pixels: Vec::new(),
             size: [0, 0],
@@ -86,10 +113,52 @@ impl Player {
             rewinding: false,
             last_rewind: std::time::Instant::now(),
             interaction: interaction::Interaction::default(),
+            cursor_visible: None,
+            waker_installed: false,
             mode: playback::Mode::default(),
             eof_armed: false,
             capture: capture::Capture::default(),
+            decoder: decoder::Decoder::default(),
+            display_color: "尚未设置窗口颜色空间".into(),
         }
+    }
+
+    /// 有 OpenGL 上下文时优先创建零拷贝内核，失败则回退软件渲染。
+    fn load_backend(
+        path: &std::path::Path,
+        hardware: bool,
+        gl: Option<std::sync::Arc<eframe::glow::Context>>,
+    ) -> (
+        Result<mpv::Mpv, String>,
+        Option<std::sync::Arc<eframe::glow::Context>>,
+    ) {
+        if gl.is_some() {
+            if let Ok(backend) = mpv::Mpv::with_opengl(path, hardware) {
+                return (Ok(backend), gl);
+            }
+        }
+        (mpv::Mpv::with_hwdec(path, hardware), None)
+    }
+
+    fn replace_backend(&mut self, path: PathBuf) -> Result<(), String> {
+        // 旧内核的 OpenGL 渲染上下文必须在当前 GL 上下文中释放，先于新内核创建。
+        self.backend = None;
+        let gl = self
+            .gl
+            .take()
+            .or_else(|| self.gl_video.as_ref().map(|video| video.gl().clone()));
+        let (result, gl) = Self::load_backend(&path, self.decoder.hardware, gl);
+        self.gl = gl;
+        self.backend = Some(result?);
+        self.waker_installed = false;
+        self.reset_color_backend();
+        self.runtime = path;
+        Ok(())
+    }
+
+    fn clear_video(&mut self) {
+        self.texture = None;
+        self.gl_ready = false;
     }
 
     fn command(&mut self, values: &[&str]) -> bool {
@@ -119,6 +188,12 @@ impl Player {
         let Some(path) = self.playlist.get(index).cloned() else {
             return;
         };
+        self.clear_hdtv_shader();
+        // 切换文件前移除可选 gamma 对照滤镜，避免影响下一项。
+        if self.decoder.gamma_adjusted {
+            self.command(&["vf", "remove", "@system-gamma"]);
+            self.decoder.gamma_adjusted = false;
+        }
         if self.command(&["loadfile", &path.to_string_lossy(), "replace"]) {
             self.eof_armed = false;
             self.capture.reset_range();
@@ -129,7 +204,7 @@ impl Player {
             self.rewinding = false;
             self.selected = Some(index);
             self.playing = true;
-            self.texture = None;
+            self.clear_video();
             self.capture.frame = None;
             self.status = path
                 .file_name()
@@ -279,8 +354,29 @@ impl Player {
 }
 
 impl eframe::App for Player {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_millis(16));
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // 退出时 GL 上下文仍有效，按顺序释放 mpv 渲染上下文和纹理。
+        self.backend = None;
+        if let Some(video) = self.gl_video.take() {
+            video.destroy();
+        }
+    }
+
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let active = self.playing
+            && self.property("pause").as_deref() != Some("yes")
+            && self.property("eof-reached").as_deref() != Some("yes");
+        if !self.waker_installed {
+            if let Some(backend) = &mut self.backend {
+                let ctx = ctx.clone();
+                // request_repaint() 每次会多画一帧；非零延迟只画一次，按视频帧率重绘。
+                backend.set_waker(move || ctx.request_repaint_after(Duration::from_millis(1)));
+                self.waker_installed = true;
+            }
+        }
+        // 新帧由 mpv 回调触发重绘；定时重绘只用于刷新进度和状态。
+        ctx.request_repaint_after(Duration::from_millis(repaint_interval_ms(active)));
+        self.refresh_decoder();
         if self.brand.is_none() {
             if let Ok(image) = image::load_from_memory(include_bytes!("../resources/AppIcon.png")) {
                 let image = image
@@ -362,36 +458,74 @@ impl eframe::App for Player {
             ctx,
             fullscreen,
             active,
-            self.notice.is_some() || self.capture.open || self.capture.image_open,
+            self.notice.is_some()
+                || self.capture.open
+                || self.capture.image_open
+                || self.decoder.open,
         );
         self.shortcuts(ctx);
-        ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(chrome));
+        // send_viewport_cmd 会立即请求重绘，每帧发送会让界面按屏幕刷新率空转。
+        if self.cursor_visible != Some(chrome) {
+            self.cursor_visible = Some(chrome);
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(chrome));
+        }
         if chrome {
             self.toolbar(ctx);
             self.controls(ctx);
         }
         self.playlist_panel(ctx);
         self.capture_window(ctx);
+        self.decoder_window(ctx);
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(egui::Color32::BLACK))
             .show(ctx, |ui| {
                 let available = ui.available_size();
-                let render_size = if self.rotation % 180 == 90 {
-                    egui::vec2(available.y, available.x)
-                } else {
-                    available
-                };
-                let scale = (1920.0 / render_size.x.max(1.0))
-                    .min(1080.0 / render_size.y.max(1.0))
-                    .min(1.0);
-                let size = [
-                    (render_size.x * scale).max(1.0) as usize,
-                    (render_size.y * scale).max(1.0) as usize,
-                ];
+                let (render_size, size) = video_layout::layout(
+                    available,
+                    self.decoder.source_size,
+                    if self.decoder.retina {
+                        ctx.pixels_per_point()
+                    } else {
+                        1.0
+                    },
+                    self.rotation % 180 == 90,
+                );
                 let resized = self.size != size;
                 self.size = size;
-                self.pixels.resize(size[0] * size[1] * 4, 0);
-                if self.playing {
+                let opengl = self.backend.as_ref().is_some_and(mpv::Mpv::is_opengl);
+                if opengl && self.gl_video.is_none() {
+                    if let Some(gl) = self.gl.clone() {
+                        match gl_video::GlVideo::new(gl, frame) {
+                            Ok(video) => self.gl_video = Some(video),
+                            Err(error) => self.status = error,
+                        }
+                    }
+                }
+                if opengl {
+                    self.pixels = Vec::new();
+                    if let (true, Some(backend), Some(video)) =
+                        (self.playing, &self.backend, &mut self.gl_video)
+                    {
+                        let result = video.resize(size).and_then(|resized| {
+                            backend.render_opengl(
+                                video.fbo(),
+                                video.internal_format(),
+                                size[0],
+                                size[1],
+                                resized || !self.gl_ready,
+                            )
+                        });
+                        video.finish();
+                        match result {
+                            Ok(true) => self.gl_ready = true,
+                            Ok(false) => {}
+                            Err(error) => self.status = error,
+                        }
+                    }
+                } else {
+                    self.pixels.resize(size[0] * size[1] * 4, 0);
+                }
+                if self.playing && !opengl {
                     if let Some(backend) = &self.backend {
                         match backend.render(
                             size[0],
@@ -400,10 +534,29 @@ impl eframe::App for Player {
                             resized || self.texture.is_none(),
                         ) {
                             Ok(true) => {
-                                let image = std::sync::Arc::new(
-                                    egui::ColorImage::from_rgba_unmultiplied(size, &self.pixels),
-                                );
-                                self.capture.frame = Some(image.clone());
+                                let image = match self.video_image.as_mut() {
+                                    Some(existing)
+                                        if existing.size == size
+                                            && std::sync::Arc::strong_count(existing) == 1 =>
+                                    {
+                                        std::sync::Arc::get_mut(existing).map(|existing| {
+                                            video_layout::update_opaque_frame(
+                                                existing,
+                                                size,
+                                                &self.pixels,
+                                            );
+                                        });
+                                        existing.clone()
+                                    }
+                                    _ => std::sync::Arc::new(video_layout::opaque_frame(
+                                        size,
+                                        &self.pixels,
+                                    )),
+                                };
+                                self.video_image = Some(image.clone());
+                                if self.capture.image_open {
+                                    self.capture.frame = Some(image.clone());
+                                }
                                 let image = egui::ImageData::Color(image);
                                 if let Some(texture) = &mut self.texture {
                                     texture.set(image, egui::TextureOptions::LINEAR);
@@ -420,7 +573,17 @@ impl eframe::App for Player {
                         }
                     }
                 }
-                if let Some(texture) = &self.texture {
+                let texture = match (&self.gl_video, &self.texture) {
+                    (Some(video), _) if self.gl_ready => Some(egui::load::SizedTexture::new(
+                        video.id,
+                        egui::vec2(video.size[0] as f32, video.size[1] as f32),
+                    )),
+                    (_, Some(texture)) if !opengl => {
+                        Some(egui::load::SizedTexture::from_handle(texture))
+                    }
+                    _ => None,
+                };
+                if let Some(texture) = texture {
                     let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click());
                     if response.double_clicked() {
                         self.toggle_fullscreen(ctx);
@@ -464,6 +627,14 @@ impl eframe::App for Player {
     }
 }
 
+fn repaint_interval_ms(active: bool) -> u64 {
+    if active {
+        250
+    } else {
+        100
+    }
+}
+
 fn timestamp(seconds: f64) -> String {
     let seconds = seconds.max(0.0) as u64;
     format!(
@@ -477,6 +648,12 @@ fn timestamp(seconds: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repaint_interval_only_refreshes_status() {
+        assert_eq!(repaint_interval_ms(false), 100);
+        assert_eq!(repaint_interval_ms(true), 250);
+    }
 
     #[test]
     #[ignore = "requires local libmpv and COMPACT_TEST_VIDEO fixture"]
@@ -636,7 +813,17 @@ fn main() -> eframe::Result {
                 }
                 creation.egui_ctx.set_fonts(fonts);
             }
-            let mut player = Player::new();
+            // COMPACT_PLAYER_RENDER=software 强制旧的软件渲染路径，便于对比和排查。
+            let gl = creation
+                .gl
+                .clone()
+                .filter(|_| std::env::var("COMPACT_PLAYER_RENDER").as_deref() != Ok("software"));
+            let mut player = Player::create(gl);
+            player.display_color = match display_color::configure(creation) {
+                Ok(description) => description,
+                Err(error) => format!("sRGB 设置失败：{error}"),
+            };
+            eprintln!("窗口颜色空间：{}", player.display_color);
             player.add(
                 std::env::args_os()
                     .skip(1)
